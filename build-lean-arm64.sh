@@ -1,4 +1,5 @@
-#!/bin/bash -euo pipefail
+#!/bin/bash
+set -euo pipefail
 
 # Reproducible ARM64 build & < 1 MB size-gate verifier for mpv-android lean patch.
 # Run on Ubuntu/Debian Linux (x86_64) or GitHub Actions ubuntu-latest.
@@ -21,7 +22,7 @@ else
     echo "    Using cached arm64 libmpv prefix."
 fi
 if [[ ! -f prefix/arm64/lib/libchromaprint.a ]]; then
-    ./buildall.sh --arch arm64 chromaprint
+    ./buildall.sh --arch arm64 -n chromaprint
 else
     echo "    Using cached arm64 libchromaprint.a."
 fi
