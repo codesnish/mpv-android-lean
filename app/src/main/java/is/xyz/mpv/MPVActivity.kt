@@ -2006,7 +2006,10 @@ mediaAssist?.destroy()
         if (!activityIsForeground) return
         eventUiHandler.post { eventPropertyUi(property, value, metaUpdated) }
     }
-mediaAssist?.onEndFile()
+
+    override fun event(eventId: Int) {
+        if (eventId == MpvEvent.MPV_EVENT_END_FILE) {
+            mediaAssist?.onEndFile()
             psc.eof()
             updateMediaSession()
         }
@@ -2020,9 +2023,6 @@ mediaAssist?.onEndFile()
 
         if (eventId == MpvEvent.MPV_EVENT_START_FILE) {
             mediaAssist?.onStartFile()
-            finishWithResult(if (playbackHasStarted) RESULT_OK else RESULT_CANCELED)
-
-        if (eventId == MpvEvent.MPV_EVENT_START_FILE) {
             val cmds = onloadCommands.toTypedArray()
             onloadCommands.clear()
             for (c in cmds)
