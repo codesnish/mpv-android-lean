@@ -28,8 +28,9 @@ cmake -S . -B "$build" -G Ninja \
 	-DCMAKE_FIND_ROOT_PATH="$prefix_dir" \
 	-DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH \
 	-DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
-	-DCMAKE_C_FLAGS="-Os -fvisibility=hidden -ffunction-sections -fdata-sections" \
-	-DCMAKE_CXX_FLAGS="-Os -fvisibility=hidden -fvisibility-inlines-hidden -ffunction-sections -fdata-sections" \
+	-DCMAKE_C_FLAGS="-Os -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections" \
+	-DCMAKE_CXX_FLAGS="-Os -fPIC -fvisibility=hidden -fvisibility-inlines-hidden -ffunction-sections -fdata-sections" \
+	-DCMAKE_POSITION_INDEPENDENT_CODE=ON \
 	-DBUILD_SHARED_LIBS=OFF \
 	-DBUILD_TOOLS=OFF \
 	-DBUILD_TESTS=OFF \
