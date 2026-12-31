@@ -38,7 +38,6 @@ android {
             applicationIdSuffix ".lean"
             versionNameSuffix "-lean"
             minSdkVersion 30
-            resValue "string", "mpv_activity", "mpv Lean"
         }
     }
 
