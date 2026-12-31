@@ -248,6 +248,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
 
     private var playbackHasStarted = false
     private var onloadCommands = mutableListOf<Array<String>>()
+    private var mediaAssist: `is`.xyz.mpv.assist.MediaAssistCoordinator? = null
 
     // Activity lifetime
 
@@ -303,6 +304,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
         }
 
         player.addObserver(this)
+        mediaAssist = `is`.xyz.mpv.assist.MediaAssistCoordinator(applicationContext).also { it.start() }
         player.initialize(filesDir.path, cacheDir.path)
         player.playFile(filepath)
 
@@ -370,7 +372,10 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
 
         // take the background service with us
         stopServiceRunnable.run()
+mediaAssist?.destroy()
+        mediaAssist = null
 
+        
         player.removeObserver(this)
         player.destroy()
         super.onDestroy()
@@ -2001,14 +2006,20 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
         if (!activityIsForeground) return
         eventUiHandler.post { eventPropertyUi(property, value, metaUpdated) }
     }
-
-    override fun event(eventId: Int) {
-        if (eventId == MpvEvent.MPV_EVENT_END_FILE) {
+mediaAssist?.onEndFile()
             psc.eof()
             updateMediaSession()
         }
 
+        if (eventId == MpvEvent.MPV_EVENT_PLAYBACK_RESTART) {
+            mediaAssist?.onPlaybackRestart()
+        }
+
         if (eventId == MpvEvent.MPV_EVENT_SHUTDOWN)
+            finishWithResult(if (playbackHasStarted) RESULT_OK else RESULT_CANCELED)
+
+        if (eventId == MpvEvent.MPV_EVENT_START_FILE) {
+            mediaAssist?.onStartFile()
             finishWithResult(if (playbackHasStarted) RESULT_OK else RESULT_CANCELED)
 
         if (eventId == MpvEvent.MPV_EVENT_START_FILE) {

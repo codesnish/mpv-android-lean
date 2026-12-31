@@ -126,6 +126,35 @@ object MPVLib {
         }
     }
 
+    private val client_message_observers = mutableListOf<ClientMessageObserver>()
+
+    @JvmStatic
+    fun addClientMessageObserver(o: ClientMessageObserver) {
+        synchronized(client_message_observers) {
+            client_message_observers.add(o)
+        }
+    }
+
+    @JvmStatic
+    fun removeClientMessageObserver(o: ClientMessageObserver) {
+        synchronized(client_message_observers) {
+            client_message_observers.remove(o)
+        }
+    }
+
+    @JvmStatic
+    fun clientMessage(args: Array<String>) {
+        val snapshot = synchronized(client_message_observers) {
+            client_message_observers.toList()
+        }
+        for (o in snapshot)
+            o.onClientMessage(args)
+    }
+
+    interface ClientMessageObserver {
+        fun onClientMessage(args: Array<String>)
+    }
+
     interface EventObserver {
         fun eventProperty(property: String)
         fun eventProperty(property: String, value: Long)

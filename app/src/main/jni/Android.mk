@@ -64,10 +64,17 @@ LOCAL_EXPORT_C_INCLUDES := $(PREFIX)/include
 include $(PREBUILT_SHARED_LIBRARY)
 
 include $(CLEAR_VARS)
+LOCAL_MODULE := libchromaprint
+LOCAL_SRC_FILES := $(PREFIX)/lib/libchromaprint.a
+LOCAL_EXPORT_C_INCLUDES := $(PREFIX)/include
+include $(PREBUILT_STATIC_LIBRARY)
+
+include $(CLEAR_VARS)
 
 LOCAL_MODULE    := libplayer
-LOCAL_CFLAGS    := -Werror
-LOCAL_CPPFLAGS  += -std=c++11
+LOCAL_CFLAGS    := -Werror -ffunction-sections -fdata-sections
+LOCAL_CPPFLAGS  += -std=c++14 -DCHROMAPRINT_NODLL
+LOCAL_LDFLAGS   += -Wl,--gc-sections
 LOCAL_SRC_FILES := \
 	main.cpp \
 	render.cpp \
@@ -75,8 +82,10 @@ LOCAL_SRC_FILES := \
 	jni_utils.cpp \
 	property.cpp \
 	event.cpp \
-	thumbnail.cpp
+	thumbnail.cpp \
+	media_analysis.cpp
 LOCAL_LDLIBS    := -llog -latomic
-LOCAL_SHARED_LIBRARIES := swscale avcodec mpv
+LOCAL_SHARED_LIBRARIES := swscale swresample avformat avcodec avutil mpv
+LOCAL_STATIC_LIBRARIES := chromaprint
 
 include $(BUILD_SHARED_LIBRARY)

@@ -18,6 +18,7 @@ v_mbedtls=3.6.7
 v_libxml2=2.15.4
 v_fontconfig=2.18.3
 v_curl=8.21.0
+v_chromaprint=1.6.2
 
 
 ## Dependency tree
@@ -26,6 +27,7 @@ dep_mbedtls=()
 dep_dav1d=()
 dep_libxml2=()
 dep_ffmpeg=(mbedtls dav1d libxml2)
+dep_chromaprint=(ffmpeg)
 dep_freetype2=()
 dep_fontconfig=(libxml2 freetype2)
 dep_fribidi=()
@@ -36,7 +38,7 @@ dep_lua=()
 dep_libplacebo=()
 dep_curl=(mbedtls)
 dep_mpv=(ffmpeg libass lua libplacebo curl)
-dep_mpv_android=(mpv)
+dep_mpv_android=(mpv chromaprint)
 
 
 ## for CI workflow

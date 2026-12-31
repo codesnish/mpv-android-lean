@@ -82,6 +82,13 @@ if [ ! -d curl ]; then
 		tar -xz -C curl --strip-components=1
 fi
 
+# chromaprint
+if [ ! -d chromaprint ]; then
+	mkdir chromaprint
+	$WGET https://github.com/acoustid/chromaprint/releases/download/v$v_chromaprint/chromaprint-$v_chromaprint.tar.gz -O - | \
+		tar -xz -C chromaprint --strip-components=1
+fi
+
 # mpv
 [ ! -d mpv ] && git clone https://github.com/mpv-player/mpv
 

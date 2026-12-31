@@ -99,6 +99,37 @@ internal object Utils {
             copyAssetFile(assetManager, name, File("$configDir/$name"))
         }
 
+        // Deploy lean assist Lua scripts (always refreshed) and default configs (created if missing).
+        val managedScripts = arrayOf(
+            "scripts/gapskip.lua",
+            "scripts/jumpskip.lua",
+            "scripts/autosub-synced.lua"
+        )
+        for (rel in managedScripts) {
+            val dst = File(configDir, rel)
+            dst.parentFile?.mkdirs()
+            try {
+                copyAssetFile(assetManager, "assist/$rel", dst)
+            } catch (e: IOException) {
+                Log.w(TAG, "Failed to deploy script asset $rel", e)
+            }
+        }
+        val defaultConfigs = arrayOf(
+            "mpv.conf",
+            "script-opts/jumpskip.conf"
+        )
+        for (rel in defaultConfigs) {
+            val dst = File(configDir, rel)
+            if (!dst.exists()) {
+                dst.parentFile?.mkdirs()
+                try {
+                    copyAssetFile(assetManager, "assist/$rel", dst)
+                } catch (e: IOException) {
+                    Log.w(TAG, "Failed to deploy config asset $rel", e)
+                }
+            }
+        }
+
         // we used to ship this, but it's no longer needed
         File("$configDir/subfont.ttf").delete()
 

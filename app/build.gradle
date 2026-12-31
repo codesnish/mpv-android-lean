@@ -34,6 +34,12 @@ android {
             versionNameSuffix "-allstorage"
             minSdkVersion 30
         }
+        lean {
+            applicationIdSuffix ".lean"
+            versionNameSuffix "-lean"
+            minSdkVersion 30
+            resValue "string", "mpv_activity", "mpv Lean"
+        }
     }
 
     buildFeatures {

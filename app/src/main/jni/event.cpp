@@ -1,4 +1,5 @@
 #include <jni.h>
+#include <string.h>
 
 #include <mpv/client.h>
 
@@ -43,6 +44,44 @@ static void sendPropertyUpdateToJava(JNIEnv *env, mpv_event_property *prop)
 static void sendEventToJava(JNIEnv *env, int event)
 {
     env->CallStaticVoidMethod(mpv_MPVLib, mpv_MPVLib_event, event);
+}
+
+static void sendClientMessageToJava(JNIEnv *env, mpv_event_client_message *cm)
+{
+    if (!cm || cm->num_args <= 0 || cm->num_args > 16)
+        return;
+
+    // Only forward typed lean-assist messages to keep event_thread lightweight.
+    if (!cm->args[0] || strncmp(cm->args[0], "assist-", 7) != 0)
+        return;
+
+    size_t total_bytes = 0;
+    for (int i = 0; i < cm->num_args; i++) {
+        if (!cm->args[i])
+            return;
+        total_bytes += strlen(cm->args[i]);
+        if (total_bytes > 1024 * 1024)
+            return;
+    }
+
+    jclass str_cls = env->FindClass("java/lang/String");
+    if (!str_cls)
+        return;
+    jobjectArray jargs = env->NewObjectArray(cm->num_args, str_cls, NULL);
+    env->DeleteLocalRef(str_cls);
+    if (!jargs)
+        return;
+
+    for (int i = 0; i < cm->num_args; i++) {
+        jstring s = env->NewStringUTF(cm->args[i]);
+        if (s) {
+            env->SetObjectArrayElement(jargs, i, s);
+            env->DeleteLocalRef(s);
+        }
+    }
+
+    env->CallStaticVoidMethod(mpv_MPVLib, mpv_MPVLib_clientMessage, jargs);
+    env->DeleteLocalRef(jargs);
 }
 
 static void sendLogMessageToJava(JNIEnv *env, mpv_event_log_message *msg)
@@ -97,6 +136,9 @@ void *event_thread(void *arg)
         case MPV_EVENT_PROPERTY_CHANGE:
             mp_property = (mpv_event_property*)mp_event->data;
             sendPropertyUpdateToJava(env, mp_property);
+            break;
+        case MPV_EVENT_CLIENT_MESSAGE:
+            sendClientMessageToJava(env, (mpv_event_client_message*)mp_event->data);
             break;
         default:
             ALOGV("event: %s\n", mpv_event_name(mp_event->event_id));
