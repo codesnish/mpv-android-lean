@@ -12,10 +12,14 @@ if [[ -n "${ANDROID_HOME:-}" && -d "$ANDROID_HOME" && ! -e sdk/android-sdk-linux
     ln -sv "$ANDROID_HOME" sdk/android-sdk-linux
 fi
 
-echo "==> 1/4 Downloading pinned SDK, NDK, and native dependencies (including Chromaprint 1.6.2)..."
-IN_CI=1 ./download.sh
+echo "==> 1/4 Downloading pinned SDK & NDK..."
+IN_CI=1 ./include/download-sdk.sh
 
 echo "==> 2/4 Building native ARM64 libraries (ffmpeg, libmpv, libchromaprint.a)..."
+if [[ ! -f prefix/arm64/lib/libmpv.so || ! -f prefix/arm64/lib/libchromaprint.a ]]; then
+    echo "    Cache miss: downloading native dependency sources..."
+    IN_CI=1 ./include/download-deps.sh
+fi
 if [[ ! -f prefix/arm64/lib/libmpv.so ]]; then
     ./buildall.sh --arch arm64 mpv
 else
