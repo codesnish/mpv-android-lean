@@ -469,7 +469,19 @@ internal object SubSyncEngine {
         val subName = "$baseName.$lang.srt"
         val target = File(videoFile.parentFile, subName)
         val savedFile = try {
-            targcomputeReleaseMatchScore(videoStem: String, subName: String, isHashMatch: Boolean): Int {
+            target.writeText(finalText, Charsets.UTF_8)
+            target
+        } catch (_: Exception) {
+            val fallback = File(cache.savedSubsDirectory(), subName)
+            fallback.writeText(finalText, Charsets.UTF_8)
+            fallback
+        }
+
+        cache.recordVerifiedSub(savedFile.absolutePath, savedFile.length(), savedFile.lastModified() / 1000L)
+        return savedFile.absolutePath
+    }
+
+    private fun computeReleaseMatchScore(videoStem: String, subName: String, isHashMatch: Boolean): Int {
         var score = if (isHashMatch) 100 else 0
         val vNorm = videoStem.lowercase()
         val sNorm = subName.substringBeforeLast('.').lowercase()
