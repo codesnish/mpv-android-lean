@@ -20,6 +20,7 @@ abstract class BaseMPVView(context: Context, attrs: AttributeSet) : SurfaceView(
         /* set normal options (user-supplied config can override) */
         MPVLib.setOptionString("config", "yes")
         MPVLib.setOptionString("config-dir", configDir)
+        MPVLib.setOptionString("load-scripts", "yes")
         for (opt in arrayOf("gpu-shader-cache-dir", "icc-cache-dir"))
             MPVLib.setOptionString(opt, cacheDir)
         initOptions()
