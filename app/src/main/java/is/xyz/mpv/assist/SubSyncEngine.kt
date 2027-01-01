@@ -24,7 +24,9 @@ import kotlin.math.pow
 internal object SubSyncEngine {
     private val CJK_RE = Regex("""[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]""")
     private val SRT_TIME_RE = Regex("""(\d+):(\d+):(\d+)[,.](\d+)\s*-->""")
+    private val SRT_RANGE_RE = Regex("""(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})(\s*-->\s*)(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})""")
     private val ASS_TIME_RE = Regex("""^Dialogue:\s*\d+,(\d+):(\d+):(\d+)\.(\d+),""", RegexOption.MULTILINE)
+    private val SXXEXX_RE = Regex("""(?i)(?:^|[\s._\-\(\[])S(\d{1,2})[\s._\-]?E(\d{1,3})(?:$|[\s._\-\)\]])""")
 
     data class Config(
         val language: String = "en",
@@ -200,6 +202,58 @@ internal object SubSyncEngine {
     fun stripCjk(text: String): String =
         text.lineSequence().filterNot { CJK_RE.containsMatchIn(it) }.joinToString("\n")
 
+    private fun estimateConstantShift(cues: DoubleArray, refWindows: Array<DoubleArray>): Double? {
+        if (cues.size < 20 || refWindows.isEmpty()) return null
+        val offsets = ArrayList<Double>()
+        for (ref in refWindows) {
+            for (r in ref) {
+                var idx = cues.binarySearch(r)
+                if (idx < 0) idx = -(idx + 1)
+                var bestDiff = 999.0
+                if (idx < cues.size) {
+                    val d = r - cues[idx]
+                    if (abs(d) < abs(bestDiff)) bestDiff = d
+                }
+                if (idx > 0) {
+                    val d = r - cues[idx - 1]
+                    if (abs(d) < abs(bestDiff)) bestDiff = d
+                }
+                if (abs(bestDiff) <= 30.0) offsets.add(bestDiff)
+            }
+        }
+        if (offsets.size < 10) return null
+        val delta = median(offsets.toDoubleArray())
+        return if (abs(delta) in 0.30..30.0) delta else null
+    }
+
+    private fun formatSrtTime(secRaw: Double): String {
+        val msTotal = kotlin.math.max(0L, kotlin.math.round(secRaw * 1000.0).toLong())
+        val h = msTotal / 3_600_000L
+        val m = (msTotal % 3_600_000L) / 60_000L
+        val s = (msTotal % 60_000L) / 1000L
+        val ms = msTotal % 1000L
+        return "%02d:%02d:%02d,%03d".format(h, m, s, ms)
+    }
+
+    private fun shiftSrtText(text: String, deltaSec: Double): String =
+        SRT_RANGE_RE.replace(text) { m ->
+            val s1 = m.groupValues[1].toInt() * 3600.0 + m.groupValues[2].toInt() * 60.0 +
+                m.groupValues[3].toInt() + m.groupValues[4].toInt() / 1000.0 + deltaSec
+            val s2 = m.groupValues[6].toInt() * 3600.0 + m.groupValues[7].toInt() * 60.0 +
+                m.groupValues[8].toInt() + m.groupValues[9].toInt() / 1000.0 + deltaSec
+            "${formatSrtTime(s1)}${m.groupValues[5]}${formatSrtTime(kotlin.math.max(s1 + 0.05, s2))}"
+        }
+
+    private fun tryAutoShiftSrt(rawText: String, refWindows: Array<DoubleArray>): Pair<Double, String>? {
+        if (!SRT_RANGE_RE.containsMatchIn(rawText)) return null
+        val cues = parseSubCues(rawText)
+        val delta = estimateConstantShift(cues, refWindows) ?: return null
+        val shiftedCues = DoubleArray(cues.size) { cues[it] + delta }
+        val score = scoreAgainstReference(shiftedCues, refWindows)
+        if (!score.synced || score.within1sRatio < 0.80 || score.medianError > 0.35) return null
+        return score.medianError to shiftSrtText(rawText, delta)
+    }
+
     fun verifyExisting(
         context: Context,
         configDir: File,
@@ -237,53 +291,88 @@ internal object SubSyncEngine {
         }
 
         val replacement = findAndSaveSubtitle(videoPath, lang, cfg, refWindows, cache, isCancelled)
-            ?: return Result("UNSYNCED")
-        return Result("REPLACED", replacement)
-    }
+        if (replacement != null) {
+            return Result("REPLACED", replacement)
+        }
 
-    fun download(
-        context: Context,
-        configDir: File,
-        cache: AssistCache,
-        videoPath: String,
-        langArg: String?,
-        jobId: Long,
-        isCancelled: () -> Boolean
-    ): Result {
-        val cfg = loadConfig(configDir)
-        val lang = if (!langArg.isNullOrBlank()) langArg else cfg.language
-        val refWindows = extractReferenceWindows(videoPath, lang, jobId)
-        if (isCancelled()) return Result("CANCELLED")
+        // If no online zero-offset match was found, align the existing SRT if it has a constant offset.
+        val shifted = tryAutoShiftSrt(text, refWindows)
+        if (shifted != null) {
+            val savedFile = try {
+                subFile.writeText(shifted.second, Charsets.UTF_8)
+                subFile
+            } catch (_: Exception) {
+                val fallback = File(cache.savedSubsDirectory(), subFile.name)
+                fallback.writeText(shifted.second, Charsets.UTF_8)
+        var bestShiftedMed = Double.MAX_VALUE
+        var bestShiftedText: String? = null
 
-        val saved = findAndSaveSubtitle(videoPath, lang, cfg, refWindows, cache, isCancelled)
-            ?: return Result("NONE")
-        return Result("OK", saved)
-    }
+        val candidates = mutableListOf<Candidate>()
+        // 1) OpenSubtitles.com REST API v1 (when API key / credentials configured)
+        if (cfg.osApiKey.isNotBlank() && !isCancelled()) {
+            candidates.addAll(searchOpenSubtitlesCom(videoFile, movieHash, lang, cfg))
+        }
+        // 2) OpenSubtitles legacy REST (hash + title/episode fallback when timing reference exists)
+        if (!isCancelled()) {
+            candidates.addAll(searchOpenSubtitlesOrg(videoFile, movieHash, lang, hasRef))
+        }
 
-    private fun extractReferenceWindows(videoPath: String, lang: String, jobId: Long): Array<DoubleArray> {
-        val f = File(videoPath)
-        if (!f.isFile || !f.canRead()) return emptyArray()
-        val codes = expandLangCodes(lang)
-        return try {
-            ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                NativeMediaAssist.nativeExtractSubReferenceWindows(pfd.fd, codes, jobId) ?: emptyArray()
+        val seenIds = HashSet<String>()
+        val deduped = candidates.filter { seenIds.add("${it.provider}:${it.id}") }
+
+        val hashed = deduped.filter { it.isHashMatch }
+            .sortedBy { it.hearingImpaired }
+            .take(5)
+        val nonHashed = if (hasRef) {
+            deduped.filterNot { it.isHashMatch }
+                .sortedWith(compareByDescending<Candidate> { it.matchScore }.thenBy { it.hearingImpaired })
+                .take(8)
+        } else {
+            emptyList()
+        }
+
+        val batches = listOf(hashed, nonHashed)
+        outer@ for (batch in batches) {
+            for (cand in batch) {
+                if (isCancelled()) return null
+                val rawText = downloadCandidate(cand, cfg) ?: continue
+                val isBilingual = !foreignWanted && CJK_RE.containsMatchIn(rawText)
+                val med = if (hasRef) {
+                    val score = scoreAgainstReference(parseSubCues(rawText), refWindows)
+                    if (!score.synced) {
+                        if (!isBilingual) {
+                            val shifted = tryAutoShiftSrt(rawText, refWindows)
+                            if (shifted != null && shifted.first < bestShiftedMed) {
+                                bestShiftedMed = shifted.first
+                                bestShiftedText = shifted.second
+                            }
+                        }
+                        continue
+                    }
+                    score.medianError
+                } else {
+                    0.0
+                }
+
+                if (isBilingual) {
+                    if (med < bestBilingualMed) {
+                        bestBilingualMed = med
+                        bestBilingualText = rawText
+                    }
+                    continue
+                }
+                if (med < bestCleanMed) {
+                    bestCleanMed = med
+                    bestCleanText = rawText
+                }
+                if (!hasRef || bestCleanMed <= 0.25) break@outer
             }
-        } catch (_: Exception) {
-            emptyArray()
         }
-    }
 
-    private fun expandLangCodes(lang: String): Array<String> {
-        val l = lang.lowercase()
-        return when (l) {
-            "en", "eng" -> arrayOf("en", "eng")
-            "ja", "jpn", "jp" -> arrayOf("ja", "jpn", "jp")
-            "zh", "zho", "chi" -> arrayOf("zh", "zho", "chi")
-            "ko", "kor" -> arrayOf("ko", "kor")
-            else -> arrayOf(l)
-        }
-    }
-
+        val finalText = bestCleanText
+            ?: bestBilingualText?.let { stripCjk(it) }
+            ?: bestShiftedText
+           
     private fun findAndSaveSubtitle(
         videoPath: String,
         lang: String,
@@ -402,18 +491,40 @@ internal object SubSyncEngine {
             val fileId = fileObj.optLong("file_id", -1L)
             if (fileId <= 0L) continue
             out.add(
-                Candidate(
-                    provider = "opensubtitlescom",
-                    id = item.optString("id"),
-                    fileId = fileId,
-                    downloadUrl = null,
-                    isHashMatch = attrs.optBoolean("moviehash_match", false),
-                    hearingImpaired = attrs.optBoolean("hearing_impaired", false),
-                    matchScore = if (attrs.optBoolean("moviehash_match", false)) 100 else 50
-                )
-            )
+                Cand,
+        includeTitleFallback: Boolean
+    ): List<Candidate> {
+        val lang3 = if (lang.lowercase() == "en") "eng" else lang.lowercase()
+        val out = mutableListOf<Candidate>()
+
+        if (!movieHash.isNullOrBlank()) {
+            val hashUrl = "https://rest.opensubtitles.org/search/moviebytesize-${videoFile.length()}/moviehash-$movieHash/sublanguageid-$lang3"
+            out.addAll(fetchOpenSubtitlesOrg(hashUrl))
+        }
+
+        if (includeTitleFallback || movieHash.isNullOrBlank()) {
+            val stem = videoFile.nameWithoutExtension
+            val m = SXXEXX_RE.find(stem)
+            val queryUrl = if (m != null) {
+                val title = stem.substring(0, m.range.first)
+                    .replace(Regex("""[._]+"""), " ")
+                    .replace(Regex("""\(\d{4}\)"""), "")
+                    .trim(' ', '-', '_')
+                val season = m.groupValues[1].toInt()
+                val episode = m.groupValues[2].toInt()
+                val q = URLEncoder.encode(title.ifBlank { stem }, "UTF-8").replace("+", "%20")
+                // OpenSubtitles REST requires alphabetical path parameters.
+                "https://rest.opensubtitles.org/search/episode-$episode/query-$q/season-$season/sublanguageid-$lang3"
+            } else {
+                val q = URLEncoder.encode(stem.replace(Regex("""[._]+"""), " ").trim(), "UTF-8").replace("+", "%20")
+                "https://rest.opensubtitles.org/search/query-$q/sublanguageid-$lang3"
+            }
+            out.addAll(fetchOpenSubtitlesOrg(queryUrl))
         }
         return out
+    }
+
+    private fun fetchOpenSubtitlesOrg(url: String): List<Candidate> {
     }
 
     private fun searchOpenSubtitlesOrg(

@@ -36,8 +36,17 @@ android {
         }
         lean {
             applicationIdSuffix ".lean"
-            versionNameSuffix "-lean"
             minSdkVersion 30
+            def leanVerName = System.getenv("LEAN_VERSION_NAME")
+            if (leanVerName != null && !leanVerName.isEmpty()) {
+                versionName leanVerName
+            } else {
+                versionName "2026.09.17.0"
+            }
+            def leanVerCode = System.getenv("LEAN_VERSION_CODE")
+            if (leanVerCode != null && leanVerCode.isInteger()) {
+                versionCode leanVerCode.toInteger()
+            }
         }
     }
 

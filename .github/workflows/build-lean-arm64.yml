@@ -42,6 +42,8 @@ jobs:
 
       - name: Build ARM64 Lean APK and verify < 1 MB growth
         run: |
+          export LEAN_VERSION_NAME="2026.09.17.${GITHUB_RUN_NUMBER}"
+          export LEAN_VERSION_CODE=$((48 + GITHUB_RUN_NUMBER))
           chmod +x build-lean-arm64.sh buildscripts/scripts/chromaprint.sh
           ./build-lean-arm64.sh
 
@@ -82,9 +84,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="lean-2026-09-17-${GITHUB_RUN_NUMBER}"
+          VER="2026.09.17.${GITHUB_RUN_NUMBER}"
+          TAG="v${VER}"
           NOTES=$(cat <<EOF
-          Signed ARM64 release build of **mpv Lean** (based on upstream \`mpv-android\` \`2026-09-17\`).
+          Signed ARM64 release build of **mpv Lean** \`${VER}\` (based on upstream \`mpv-android\` \`2026-09-17\`).
 
           ### Size Gate Verification
           - Unmodified Default ARM64 APK: \`${DEF_BYTES}\` bytes
@@ -93,11 +96,12 @@ jobs:
 
           ### Installation
           - Package ID: \`is.xyz.mpv.lean\` (installs side-by-side with stock \`mpv\`)
+          - Version: \`${VER}\` (Obtainium-compatible)
           - Target ABI: \`arm64-v8a\` (16 KiB page-size aligned)
           EOF
           )
           gh release create "$TAG" \
             mpv-lean-arm64-signed.apk \
             mpv-lean-arm64-signed.apk.sha256 \
-            --title "mpv Lean ARM64 (${TAG})" \
+            --title "mpv Lean ${TAG} (ARM64)" \
             --notes "$NOTES"

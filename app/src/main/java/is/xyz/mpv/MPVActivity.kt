@@ -198,6 +198,9 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
             playBtn.setOnClickListener { player.cyclePause() }
             cycleDecoderBtn.setOnClickListener { player.cycleHwdec() }
             cycleSpeedBtn.setOnClickListener { cycleSpeed() }
+            zoomOutBtn.setOnClickListener { adjustVideoZoom(-0.05) }
+            zoomInBtn.setOnClickListener { adjustVideoZoom(0.05) }
+            fitHeightBtn.setOnClickListener { toggleFitHeight() }
             topLockBtn.setOnClickListener { lockUI() }
             topPiPBtn.setOnClickListener { goIntoPiP() }
             topMenuBtn.setOnClickListener { openTopMenu() }
@@ -214,6 +217,9 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
             prevBtn.setOnLongClickListener { openPlaylistMenu(pauseForDialog()); true }
             nextBtn.setOnLongClickListener { openPlaylistMenu(pauseForDialog()); true }
             cycleDecoderBtn.setOnLongClickListener { pickDecoder(); true }
+            zoomOutBtn.setOnLongClickListener { resetVideoZoom(); true }
+            zoomInBtn.setOnLongClickListener { resetVideoZoom(); true }
+            fitHeightBtn.setOnLongClickListener { resetVideoZoom(); true }
 
             playbackSeekbar.setOnSeekBarChangeListener(seekBarChangeListener)
         }
@@ -1041,6 +1047,32 @@ mediaAssist?.destroy()
             // time, which makes it looks like the file picker is broken.
             finishWithResult(RESULT_OK, true)
         }
+    }
+
+    private fun adjustVideoZoom(delta: Double) {
+        val current = MPVLib.getPropertyDouble("video-zoom") ?: 0.0
+        val next = (current + delta).coerceIn(-0.5, 2.0)
+        MPVLib.setPropertyDouble("video-zoom", next)
+        val pct = kotlin.math.round(Math.pow(2.0, next) * 100.0).toInt()
+        MPVLib.command(arrayOf("show-text", "Zoom: $pct%"))
+    }
+
+    private fun toggleFitHeight() {
+        val currentPanscan = MPVLib.getPropertyDouble("panscan") ?: 0.0
+        val enableFit = currentPanscan < 0.5
+        MPVLib.setPropertyString("video-aspect-override", "-1")
+        MPVLib.setPropertyDouble("video-zoom", 0.0)
+        MPVLib.setPropertyDouble("panscan", if (enableFit) 1.0 else 0.0)
+        binding.fitHeightBtn.text = if (enableFit) "NORM" else "FIT H"
+        MPVLib.command(arrayOf("show-text", if (enableFit) "Fit Height (16:10)" else "Fit Normal"))
+    }
+
+    private fun resetVideoZoom() {
+        MPVLib.setPropertyString("video-aspect-override", "-1")
+        MPVLib.setPropertyDouble("video-zoom", 0.0)
+        MPVLib.setPropertyDouble("panscan", 0.0)
+        binding.fitHeightBtn.text = "FIT H"
+        MPVLib.command(arrayOf("show-text", "Zoom: 100% (Normal)"))
     }
 
     private fun playlistPrev() = MPVLib.command(arrayOf("playlist-prev"))
