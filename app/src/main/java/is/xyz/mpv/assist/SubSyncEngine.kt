@@ -304,6 +304,76 @@ internal object SubSyncEngine {
             } catch (_: Exception) {
                 val fallback = File(cache.savedSubsDirectory(), subFile.name)
                 fallback.writeText(shifted.second, Charsets.UTF_8)
+                fallback
+            }
+            cache.recordVerifiedSub(savedFile.absolutePath, savedFile.length(), savedFile.lastModified() / 1000L)
+            return Result("REPLACED", savedFile.absolutePath)
+        }
+
+        return Result("UNSYNCED")
+    }
+
+    fun download(
+        context: Context,
+        configDir: File,
+        cache: AssistCache,
+        videoPath: String,
+        langArg: String?,
+        jobId: Long,
+        isCancelled: () -> Boolean
+    ): Result {
+        val cfg = loadConfig(configDir)
+        val lang = if (!langArg.isNullOrBlank()) langArg else cfg.language
+        val refWindows = extractReferenceWindows(videoPath, lang, jobId)
+        if (isCancelled()) return Result("CANCELLED")
+
+        val saved = findAndSaveSubtitle(videoPath, lang, cfg, refWindows, cache, isCancelled)
+            ?: return Result("NONE")
+        return Result("OK", saved)
+    }
+
+    private fun extractReferenceWindows(videoPath: String, lang: String, jobId: Long): Array<DoubleArray> {
+        val f = File(videoPath)
+        if (!f.isFile || !f.canRead()) return emptyArray()
+        val codes = expandLangCodes(lang)
+        return try {
+            ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                NativeMediaAssist.nativeExtractSubReferenceWindows(pfd.fd, codes, jobId) ?: emptyArray()
+            }
+        } catch (_: Exception) {
+            emptyArray()
+        }
+    }
+
+    private fun expandLangCodes(lang: String): Array<String> {
+        val l = lang.lowercase()
+        return when (l) {
+            "en", "eng" -> arrayOf("en", "eng")
+            "ja", "jpn", "jp" -> arrayOf("ja", "jpn", "jp")
+            "zh", "zho", "chi" -> arrayOf("zh", "zho", "chi")
+            "ko", "kor" -> arrayOf("ko", "kor")
+            else -> arrayOf(l)
+        }
+    }
+
+    private fun findAndSaveSubtitle(
+        videoPath: String,
+        lang: String,
+        cfg: Config,
+        refWindows: Array<DoubleArray>,
+        cache: AssistCache,
+        isCancelled: () -> Boolean
+    ): String? {
+        val videoFile = File(videoPath)
+        if (!videoFile.isFile || !videoFile.canRead()) return null
+        val movieHash = computeOpenSubtitlesHash(videoFile)
+        val hasRef = refWindows.isNotEmpty()
+        val foreignWanted = lang.lowercase() in setOf("zh", "zho", "ja", "jpn", "ko", "kor")
+
+        var bestCleanMed = Double.MAX_VALUE
+        var bestCleanText: String? = null
+        var bestBilingualMed = Double.MAX_VALUE
+        var bestBilingualText: String? = null
         var bestShiftedMed = Double.MAX_VALUE
         var bestShiftedText: String? = null
 
@@ -372,77 +442,7 @@ internal object SubSyncEngine {
         val finalText = bestCleanText
             ?: bestBilingualText?.let { stripCjk(it) }
             ?: bestShiftedText
-           
-    private fun findAndSaveSubtitle(
-        videoPath: String,
-        lang: String,
-        cfg: Config,
-        refWindows: Array<DoubleArray>,
-        cache: AssistCache,
-        isCancelled: () -> Boolean
-    ): String? {
-        val videoFile = File(videoPath)
-        if (!videoFile.isFile || !videoFile.canRead()) return null
-        val movieHash = computeOpenSubtitlesHash(videoFile)
-        val hasRef = refWindows.isNotEmpty()
-        val foreignWanted = lang.lowercase() in setOf("zh", "zho", "ja", "jpn", "ko", "kor")
-
-        var bestCleanMed = Double.MAX_VALUE
-        var bestCleanText: String? = null
-        var bestBilingualMed = Double.MAX_VALUE
-        var bestBilingualText: String? = null
-
-        val candidates = mutableListOf<Candidate>()
-        // 1) OpenSubtitles.com REST API v1 (when API key / credentials configured)
-        if (cfg.osApiKey.isNotBlank() && !isCancelled()) {
-            candidates.addAll(searchOpenSubtitlesCom(videoFile, movieHash, lang, cfg))
-        }
-        // 2) OpenSubtitles legacy REST (hash + filename)
-        if (!isCancelled()) {
-            candidates.addAll(searchOpenSubtitlesOrg(videoFile, movieHash, lang))
-        }
-
-        val hashed = candidates.filter { it.isHashMatch }
-            .sortedBy { it.hearingImpaired }
-            .take(5)
-        val nonHashed = if (hasRef) {
-            candidates.filterNot { it.isHashMatch }
-                .sortedWith(compareByDescending<Candidate> { it.matchScore }.thenBy { it.hearingImpaired })
-                .take(8)
-        } else {
-            emptyList()
-        }
-
-        val batches = listOf(hashed, nonHashed)
-        outer@ for (batch in batches) {
-            for (cand in batch) {
-                if (isCancelled()) return null
-                val rawText = downloadCandidate(cand, cfg) ?: continue
-                val isBilingual = !foreignWanted && CJK_RE.containsMatchIn(rawText)
-                val med = if (hasRef) {
-                    val score = scoreAgainstReference(parseSubCues(rawText), refWindows)
-                    if (!score.synced) continue
-                    score.medianError
-                } else {
-                    0.0
-                }
-
-                if (isBilingual) {
-                    if (med < bestBilingualMed) {
-                        bestBilingualMed = med
-                        bestBilingualText = rawText
-                    }
-                    continue
-                }
-                if (med < bestCleanMed) {
-                    bestCleanMed = med
-                    bestCleanText = rawText
-                }
-                if (!hasRef || bestCleanMed <= 0.25) break@outer
-            }
-        }
-
-        val finalText = bestCleanText ?: bestBilingualText?.let { stripCjk(it) } ?: return null
+            ?: return null
         val baseName = videoFile.nameWithoutExtension
         val subName = "$baseName.$lang.srt"
         val target = File(videoFile.parentFile, subName)
@@ -491,7 +491,24 @@ internal object SubSyncEngine {
             val fileId = fileObj.optLong("file_id", -1L)
             if (fileId <= 0L) continue
             out.add(
-                Cand,
+                Candidate(
+                    provider = "opensubtitlescom",
+                    id = item.optString("id"),
+                    fileId = fileId,
+                    downloadUrl = null,
+                    isHashMatch = attrs.optBoolean("moviehash_match", false),
+                    hearingImpaired = attrs.optBoolean("hearing_impaired", false),
+                    matchScore = if (attrs.optBoolean("moviehash_match", false)) 100 else 50
+                )
+            )
+        }
+        return out
+    }
+
+    private fun searchOpenSubtitlesOrg(
+        videoFile: File,
+        movieHash: String?,
+        lang: String,
         includeTitleFallback: Boolean
     ): List<Candidate> {
         val lang3 = if (lang.lowercase() == "en") "eng" else lang.lowercase()
@@ -525,23 +542,6 @@ internal object SubSyncEngine {
     }
 
     private fun fetchOpenSubtitlesOrg(url: String): List<Candidate> {
-    }
-
-    private fun searchOpenSubtitlesOrg(
-        videoFile: File,
-        movieHash: String?,
-        lang: String
-    ): List<Candidate> {
-        val lang3 = if (lang.lowercase() == "en") "eng" else lang.lowercase()
-        val segments = mutableListOf<String>()
-        if (!movieHash.isNullOrBlank()) {
-            segments.add("moviebytesize-${videoFile.length()}")
-            segments.add("moviehash-$movieHash")
-        } else {
-            segments.add("query-${URLEncoder.encode(videoFile.nameWithoutExtension, "UTF-8")}")
-        }
-        segments.add("sublanguageid-$lang3")
-        val url = "https://rest.opensubtitles.org/search/${segments.joinToString("/")}"
         val headers = JSONObject().put("X-User-Agent", "TemporaryUserAgent").toString()
         val resp = HttpBridge.execute("GET", url, headers, null, 15)
         if (!resp.ok) return emptyList()
