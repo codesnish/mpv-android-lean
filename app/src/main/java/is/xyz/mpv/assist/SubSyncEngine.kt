@@ -801,19 +801,7 @@ internal object SubSyncEngine {
                     GZIPInputStream(bytes.inputStream()).use { it.readBytes() }
                 bytes.size >= 2 && bytes[0] == 0x78.toByte() ->
                     InflaterInputStream(bytes.inputStream()).use { it.readBytes() }
-                else ->try {
-            conn = (URL(dlUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 4000
-                readTimeout = 15000
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "TemporaryUserAgent")
-            }
-            if (conn.responseCode !in 200..299) return null
-            val bytes = HttpBridge.readBoundedBytes(conn.inputStream, 4 * 1024 * 1024)
-            val decoded = if (bytes.size >= 2 && bytes[0] == 0x1f.toByte() && bytes[1] == 0x8b.toByte()) {
-                GZIPInputStream(bytes.inputStream()).use { it.readBytes() }
-            } else {
-                bytes
+                else -> bytes
             }
             String(decoded, Charsets.UTF_8)
         } catch (_: Exception) {
