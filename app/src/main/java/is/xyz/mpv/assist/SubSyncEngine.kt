@@ -12,14 +12,16 @@ import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.zip.GZIPInputStream
+import java.util.zip.InflaterInputStream
 import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.pow
 
 /**
- * Exact native port of desktop tools/autosub_synced.py.
- * Supports OpenSubtitles movie hashing, timing reference verification against embedded tracks,
- * bilingual CJK stripping, and verified subtitle caching.
+ * Exact native port of desktop tools/autosub_synced.py (Subliminal behavior 1:1).
+ * Supports OpenSubtitles.com, BSPlayer SOAP, and OpenSubtitles.org movie hashing,
+ * release-metadata candidate ranking, embedded timing-reference sync verification,
+ * constant-offset SRT auto-alignment, bilingual CJK stripping, and verified caching.
  */
 internal object SubSyncEngine {
     private val CJK_RE = Regex("""[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]""")
@@ -27,6 +29,13 @@ internal object SubSyncEngine {
     private val SRT_RANGE_RE = Regex("""(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})(\s*-->\s*)(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})""")
     private val ASS_TIME_RE = Regex("""^Dialogue:\s*\d+,(\d+):(\d+):(\d+)\.(\d+),""", RegexOption.MULTILINE)
     private val SXXEXX_RE = Regex("""(?i)(?:^|[\s._\-\(\[])S(\d{1,2})[\s._\-]?E(\d{1,3})(?:$|[\s._\-\)\]])""")
+    private val TOKEN_SPLIT_RE = Regex("""[^\p{L}\p{N}]+""")
+    private val BSPLAYER_SUBDOMAINS = arrayOf(
+        "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9",
+        "s101", "s102", "s103", "s104", "s105", "s106", "s107", "s108", "s109"
+    )
+    private const val BSPLAYER_UA = "BSPlayer/2.x (1022.12360)"
+    private const val DEFAULT_OSCOM_API_KEY = "mij33pjc3kOlup1qOKxnWWxvle2kFbMH"
 
     data class Config(
         val language: String = "en",
@@ -40,6 +49,7 @@ internal object SubSyncEngine {
         val id: String,
         val fileId: Long?,
         val downloadUrl: String?,
+        val releaseName: String,
         val isHashMatch: Boolean,
         val hearingImpaired: Boolean,
         val matchScore: Int
@@ -378,11 +388,22 @@ internal object SubSyncEngine {
         var bestShiftedText: String? = null
 
         val candidates = mutableListOf<Candidate>()
-        // 1) OpenSubtitles.com REST API v1 (when API key / credentials configured)
-        if (cfg.osApiKey.isNotBlank() && !isCancelled()) {
-            candidates.addAll(searchOpenSubtitlesCom(videoFile, movieHash, lang, cfg))
+        val apiKey = cfg.osApiKey.ifBlank { DEFAULT_OSCOM_API_KEY }
+        val osToken = if (cfg.osUsername.isNotBlank() && cfg.osPassword.isNotBlank() && !isCancelled()) {
+            loginOpenSubtitlesCom(cfg.osUsername, cfg.osPassword, apiKey)
+        } else {
+            null
         }
-        // 2) OpenSubtitles legacy REST (hash + title/episode fallback when timing reference exists)
+
+        // 1) BSPlayer SOAP (hash-matched exact releases, zero credentials needed)
+        if (!movieHash.isNullOrBlank() && !isCancelled()) {
+            candidates.addAll(searchBSPlayer(videoFile, movieHash, lang))
+        }
+        // 2) OpenSubtitles.com REST API v1 (when logged in or custom API key provided)
+        if ((osToken != null || cfg.osApiKey.isNotBlank()) && !isCancelled()) {
+            candidates.addAll(searchOpenSubtitlesCom(videoFile, movieHash, lang, apiKey, osToken))
+        }
+        // 3) OpenSubtitles legacy REST (hash + title/episode fallback when timing reference exists)
         if (!isCancelled()) {
             candidates.addAll(searchOpenSubtitlesOrg(videoFile, movieHash, lang, hasRef))
         }
@@ -390,8 +411,9 @@ internal object SubSyncEngine {
         val seenIds = HashSet<String>()
         val deduped = candidates.filter { seenIds.add("${it.provider}:${it.id}") }
 
+        // Rank hash matches by release-metadata similarity (exact stem/source/res/group) then non-HI.
         val hashed = deduped.filter { it.isHashMatch }
-            .sortedBy { it.hearingImpaired }
+            .sortedWith(compareByDescending<Candidate> { it.matchScore }.thenBy { it.hearingImpaired })
             .take(5)
         val nonHashed = if (hasRef) {
             deduped.filterNot { it.isHashMatch }
@@ -405,7 +427,7 @@ internal object SubSyncEngine {
         outer@ for (batch in batches) {
             for (cand in batch) {
                 if (isCancelled()) return null
-                val rawText = downloadCandidate(cand, cfg) ?: continue
+                val rawText = downloadCandidate(cand, apiKey, osToken) ?: continue
                 val isBilingual = !foreignWanted && CJK_RE.containsMatchIn(rawText)
                 val med = if (hasRef) {
                     val score = scoreAgainstReference(parseSubCues(rawText), refWindows)
@@ -447,33 +469,183 @@ internal object SubSyncEngine {
         val subName = "$baseName.$lang.srt"
         val target = File(videoFile.parentFile, subName)
         val savedFile = try {
-            target.writeText(finalText, Charsets.UTF_8)
-            target
-        } catch (_: Exception) {
-            val fallback = File(cache.savedSubsDirectory(), subName)
-            fallback.writeText(finalText, Charsets.UTF_8)
-            fallback
-        }
+            targcomputeReleaseMatchScore(videoStem: String, subName: String, isHashMatch: Boolean): Int {
+        var score = if (isHashMatch) 100 else 0
+        val vNorm = videoStem.lowercase()
+        val sNorm = subName.substringBeforeLast('.').lowercase()
+        if (sNorm.isBlank()) return score
+        if (vNorm == sNorm) return score + 100
 
-        cache.recordVerifiedSub(savedFile.absolutePath, savedFile.length(), savedFile.lastModified() / 1000L)
-        return savedFile.absolutePath
+        val vTokens = TOKEN_SPLIT_RE.split(vNorm).filter { it.length >= 2 }.toSet()
+        val sTokens = TOKEN_SPLIT_RE.split(sNorm).filter { it.length >= 2 }.toSet()
+        val overlap = vTokens.intersect(sTokens)
+        score += overlap.size * 5
+
+        // Bonus for matching source, resolution, and codec tokens (Subliminal get_matches parity).
+        val highValue = setOf(
+            "bluray", "bdrip", "brrip", "remux", "webdl", "webrip", "web", "hdtv", "dvdrip",
+            "2160p", "1080p", "720p", "480p",
+            "x265", "h265", "hevc", "x264", "h264", "av1"
+        )
+        for (tok in highValue) {
+            if (tok in vTokens && tok in sTokens) score += 15
+        }
+        // Penalize mismatched source (e.g., HDTV subtitle for BluRay video).
+        val vBluRay = "bluray" in vTokens || "bdrip" in vTokens || "brrip" in vTokens
+        val sHdtv = "hdtv" in sTokens || "webrip" in sTokens
+        if (vBluRay && sHdtv) score -= 25
+        return score
     }
+
+    private fun loginOpenSubtitlesCom(username: String, password: String, apiKey: String): String? {
+        val headers = JSONObject()
+            .put("Api-Key", apiKey)
+            .put("User-Agent", "Subliminal v2.2")
+            .put("Accept", "*/*")
+            .put("Content-Type", "application/json")
+            .toString()
+        val body = JSONObject()
+            .put("username", username)
+            .put("password", password)
+            .toString()
+        val resp = HttpBridge.execute("POST", "https://api.opensubtitles.com/api/v1/login", headers, body, 12)
+        if (!resp.ok) return null
+        return try {
+            JSONObject(resp.body).optString("token", "").ifBlank { null }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun searchBSPlayer(
+        videoFile: File,
+        movieHash: String,
+        lang: String
+    ): List<Candidate> {
+        val lang3 = if (lang.lowercase() == "en") "eng" else lang.lowercase()
+        val subdomains = BSPLAYER_SUBDOMAINS.toMutableList().apply { shuffle() }.take(3)
+        var endpoint: String? = null
+        var token: String? = null
+
+        for (sub in subdomains) {
+            val url = "http://$sub.api.bsplayer-subtitles.com/v1.php"
+            val loginXml = bsPlayerSoapCall(
+                url,
+                "logIn",
+                "<username></username><password></password><AppID>BSPlayer v2.67</AppID>"
+            ) ?: continue
+            val status = extractXmlTag(loginXml, "status")
+            val data = extractXmlTag(loginXml, "data")
+            if (status == "OK" && !data.isNullOrBlank()) {
+                endpoint = url
+                token = data
+                break
+            }
+        }
+        if (endpoint == null || token == null) return emptyList()
+
+        val out = mutableListOf<Candidate>()
+        try {
+            val searchParams = "<handle>$token</handle>" +
+                "<movieHash>$movieHash</movieHash>" +
+                "<movieSize>${videoFile.length()}</movieSize>" +
+                "<languageId>$lang3</languageId>" +
+                "<imdbId>*</imdbId>"
+            val searchXml = bsPlayerSoapCall(endpoint, "searchSubtitles", searchParams) ?: return emptyList()
+            if (extractXmlTag(searchXml, "status") != "OK") return emptyList()
+
+            val itemRe = Regex("""<item[^>]*>(.*?)</item>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+            for (m in itemRe.findAll(searchXml)) {
+                val block = m.groupValues[1]
+                val subId = extractXmlTag(block, "subID") ?: continue
+                val subName = unescapeXml(extractXmlTag(block, "subName") ?: "")
+                val dl = unescapeXml(extractXmlTag(block, "subDownloadLink") ?: "")
+                if (dl.isBlank()) continue
+                val hi = subName.lowercase().let { it.contains(".hi.") || it.contains("sdh") }
+                out.add(
+                    Candidate(
+                        provider = "bsplayer",
+                        id = subId,
+                        fileId = null,
+                        downloadUrl = dl,
+                        releaseName = subName,
+                        isHashMatch = true,
+                        hearingImpaired = hi,
+                        matchScore = computeReleaseMatchScore(videoFile.nameWithoutExtension, subName, true)
+                    )
+                )
+            }
+        } finally {
+            bsPlayerSoapCall(endpoint, "logOut", "<handle>$token</handle>")
+        }
+        return out
+    }
+
+    private fun bsPlayerSoapCall(url: String, funcName: String, params: String): String? {
+        val envelope = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
+            "<SOAP-ENV:Envelope xmlns:SOAP-ENV=\"http://schemas.xmlsoap.org/soap/envelope/\" " +
+            "xmlns:SOAP-ENC=\"http://schemas.xmlsoap.org/soap/encoding/\" " +
+            "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" " +
+            "xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" xmlns:ns1=\"$url\">" +
+            "<SOAP-ENV:Body SOAP-ENV:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">" +
+            "<ns1:$funcName>$params</ns1:$funcName></SOAP-ENV:Body></SOAP-ENV:Envelope>"
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 4000
+                readTimeout = 8000
+                doOutput = true
+                setRequestProperty("User-Agent", BSPLAYER_UA)
+                setRequestProperty("Content-Type", "text/xml; charset=utf-8")
+                setRequestProperty("Connection", "close")
+                setRequestProperty("SOAPAction", "\"http://api.bsplayer-subtitles.com/v1.php#$funcName\"")
+                setRequestProperty("Accept-Encoding", "gzip")
+            }
+            conn.outputStream.use { it.write(envelope.toByteArray(Charsets.UTF_8)) }
+            if (conn.responseCode !in 200..299) return null
+            val raw = if ("gzip".equals(conn.contentEncoding, ignoreCase = true)) {
+                GZIPInputStream(conn.inputStream)
+            } else {
+                conn.inputStream
+            }
+            String(HttpBridge.readBoundedBytes(raw, 2 * 1024 * 1024), Charsets.UTF_8)
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun extractXmlTag(xml: String, tag: String): String? {
+        val re = Regex("""<$tag(?:\s[^>]*)?>([^<]*)</$tag>""", RegexOption.IGNORE_CASE)
+        return re.find(xml)?.groupValues?.get(1)?.trim()
+    }
+
+    private fun unescapeXml(s: String): String = s
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
 
     private fun searchOpenSubtitlesCom(
         videoFile: File,
         movieHash: String?,
         lang: String,
-        cfg: Config
+        apiKey: String,
+        token: String?
     ): List<Candidate> {
         val params = mutableListOf("languages=${URLEncoder.encode(lang, "UTF-8")}")
         if (!movieHash.isNullOrBlank()) params.add("moviehash=$movieHash")
         params.add("query=${URLEncoder.encode(videoFile.nameWithoutExtension, "UTF-8")}")
         val url = "https://api.opensubtitles.com/api/v1/subtitles?${params.joinToString("&")}"
-        val headers = JSONObject()
-            .put("Api-Key", cfg.osApiKey)
-            .put("Accept", "application/json")
-            .toString()
-        val resp = HttpBridge.execute("GET", url, headers, null, 15)
+        val hdrObj = JSONObject()
+            .put("Api-Key", apiKey)
+            .put("User-Agent", "Subliminal v2.2")
+            .put("Accept", "*/*")
+        if (!token.isNullOrBlank()) hdrObj.put("Authorization", "Bearer $token")
+        val resp = HttpBridge.execute("GET", url, hdrObj.toString(), null, 15)
         if (!resp.ok) return emptyList()
 
         val out = mutableListOf<Candidate>()
@@ -490,15 +662,18 @@ internal object SubSyncEngine {
             val fileObj = files.optJSONObject(0) ?: continue
             val fileId = fileObj.optLong("file_id", -1L)
             if (fileId <= 0L) continue
+            val isHash = attrs.optBoolean("moviehash_match", false)
+            val relName = attrs.optString("release", fileObj.optString("file_name", ""))
             out.add(
                 Candidate(
                     provider = "opensubtitlescom",
                     id = item.optString("id"),
                     fileId = fileId,
                     downloadUrl = null,
-                    isHashMatch = attrs.optBoolean("moviehash_match", false),
+                    releaseName = relName,
+                    isHashMatch = isHash,
                     hearingImpaired = attrs.optBoolean("hearing_impaired", false),
-                    matchScore = if (attrs.optBoolean("moviehash_match", false)) 100 else 50
+                    matchScore = computeReleaseMatchScore(videoFile.nameWithoutExtension, relName, isHash)
                 )
             )
         }
@@ -516,7 +691,7 @@ internal object SubSyncEngine {
 
         if (!movieHash.isNullOrBlank()) {
             val hashUrl = "https://rest.opensubtitles.org/search/moviebytesize-${videoFile.length()}/moviehash-$movieHash/sublanguageid-$lang3"
-            out.addAll(fetchOpenSubtitlesOrg(hashUrl))
+            out.addAll(fetchOpenSubtitlesOrg(hashUrl, videoFile.nameWithoutExtension))
         }
 
         if (includeTitleFallback || movieHash.isNullOrBlank()) {
@@ -536,12 +711,12 @@ internal object SubSyncEngine {
                 val q = URLEncoder.encode(stem.replace(Regex("""[._]+"""), " ").trim(), "UTF-8").replace("+", "%20")
                 "https://rest.opensubtitles.org/search/query-$q/sublanguageid-$lang3"
             }
-            out.addAll(fetchOpenSubtitlesOrg(queryUrl))
+            out.addAll(fetchOpenSubtitlesOrg(queryUrl, videoFile.nameWithoutExtension))
         }
         return out
     }
 
-    private fun fetchOpenSubtitlesOrg(url: String): List<Candidate> {
+    private fun fetchOpenSubtitlesOrg(url: String, videoStem: String): List<Candidate> {
         val headers = JSONObject().put("X-User-Agent", "TemporaryUserAgent").toString()
         val resp = HttpBridge.execute("GET", url, headers, null, 15)
         if (!resp.ok) return emptyList()
@@ -558,31 +733,35 @@ internal object SubSyncEngine {
             val dl = item.optString("SubDownloadLink", "")
             if (dl.isBlank()) continue
             val matchedBy = item.optString("MatchedBy", "")
+            val isHash = matchedBy.equals("moviehash", ignoreCase = true)
+            val subName = item.optString("SubFileName", "")
             out.add(
                 Candidate(
                     provider = "opensubtitles",
                     id = item.optString("IDSubtitleFile"),
                     fileId = null,
                     downloadUrl = dl,
-                    isHashMatch = matchedBy.equals("moviehash", ignoreCase = true),
+                    releaseName = subName,
+                    isHashMatch = isHash,
                     hearingImpaired = item.optString("SubHearingImpaired", "0") == "1",
-                    matchScore = if (matchedBy.equals("moviehash", ignoreCase = true)) 100 else 40
+                    matchScore = computeReleaseMatchScore(videoStem, subName, isHash)
                 )
             )
         }
         return out
     }
 
-    private fun downloadCandidate(cand: Candidate, cfg: Config): String? {
+    private fun downloadCandidate(cand: Candidate, apiKey: String, token: String?): String? {
         var dlUrl = cand.downloadUrl
         if (cand.provider == "opensubtitlescom" && cand.fileId != null) {
-            val headers = JSONObject()
-                .put("Api-Key", cfg.osApiKey)
-                .put("Accept", "application/json")
+            val hdrObj = JSONObject()
+                .put("Api-Key", apiKey)
+                .put("User-Agent", "Subliminal v2.2")
+                .put("Accept", "*/*")
                 .put("Content-Type", "application/json")
-                .toString()
+            if (!token.isNullOrBlank()) hdrObj.put("Authorization", "Bearer $token")
             val body = JSONObject().put("file_id", cand.fileId).toString()
-            val resp = HttpBridge.execute("POST", "https://api.opensubtitles.com/api/v1/download", headers, body, 15)
+            val resp = HttpBridge.execute("POST", "https://api.opensubtitles.com/api/v1/download", hdrObj.toString(), body, 15)
             if (!resp.ok) return null
             dlUrl = try {
                 JSONObject(resp.body).optString("link", "")
@@ -594,6 +773,23 @@ internal object SubSyncEngine {
 
         var conn: HttpURLConnection? = null
         return try {
+            conn = (URL(dlUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 4000
+                readTimeout = 15000
+                instanceFollowRedirects = true
+                setRequestProperty(
+                    "User-Agent",
+                    if (cand.provider == "bsplayer") BSPLAYER_UA else "TemporaryUserAgent"
+                )
+            }
+            if (conn.responseCode !in 200..299) return null
+            val bytes = HttpBridge.readBoundedBytes(conn.inputStream, 4 * 1024 * 1024)
+            val decoded = when {
+                bytes.size >= 2 && bytes[0] == 0x1f.toByte() && bytes[1] == 0x8b.toByte() ->
+                    GZIPInputStream(bytes.inputStream()).use { it.readBytes() }
+                bytes.size >= 2 && bytes[0] == 0x78.toByte() ->
+                    InflaterInputStream(bytes.inputStream()).use { it.readBytes() }
+                else ->try {
             conn = (URL(dlUrl).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 4000
                 readTimeout = 15000
