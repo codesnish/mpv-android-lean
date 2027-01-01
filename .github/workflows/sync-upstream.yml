@@ -1,0 +1,110 @@
+name: Sync Upstream mpv-android
+
+on:
+  schedule:
+    # Run every Sunday at 04:00 UTC
+    - cron: '0 4 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    outputs:
+      updated: ${{ steps.apply.outputs.updated }}
+      new_tag: ${{ steps.check.outputs.latest_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check latest upstream mpv-android release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          CURRENT_TAG="$(tr -d ' \r\n' < UPSTREAM_TAG)"
+          LATEST_TAG="$(gh api repos/mpv-android/mpv-android/releases/latest --jq '.tag_name')"
+          echo "Current base tag : $CURRENT_TAG"
+          echo "Latest upstream  : $LATEST_TAG"
+          echo "current_tag=$CURRENT_TAG" >> "$GITHUB_OUTPUT"
+          echo "latest_tag=$LATEST_TAG" >> "$GITHUB_OUTPUT"
+          if [[ -n "$LATEST_TAG" && "$LATEST_TAG" != "$CURRENT_TAG" ]]; then
+            echo "needs_update=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "needs_update=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Apply upstream release diff onto main
+        id: apply
+        if: steps.check.outputs.needs_update == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OLD_TAG: ${{ steps.check.outputs.current_tag }}
+          NEW_TAG: ${{ steps.check.outputs.latest_tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/mpv-android/mpv-android.git
+          git fetch --depth=1 upstream "refs/tags/${OLD_TAG}:refs/tags/upstream-${OLD_TAG}"
+          git fetch --depth=1 upstream "refs/tags/${NEW_TAG}:refs/tags/upstream-${NEW_TAG}"
+
+          # Generate upstream diff excluding .github/workflows (GITHUB_TOKEN cannot push workflow edits).
+          git diff "upstream-${OLD_TAG}" "upstream-${NEW_TAG}" -- ':!.github/workflows' > /tmp/upstream.patch
+
+          if [[ ! -s /tmp/upstream.patch ]]; then
+            echo "Upstream diff is empty; updating UPSTREAM_TAG only."
+          elif ! git apply --3way /tmp/upstream.patch; then
+            echo "Merge conflict while applying upstream ${NEW_TAG}!"
+            CONFLICTS="$(git diff --name-only --diff-filter=U || true)"
+            git reset --hard HEAD
+            git clean -fd
+            EXISTING="$(gh issue list --state open --search "Upstream mpv-android ${NEW_TAG}" --json number --jq 'length')"
+            if [[ "$EXISTING" == "0" ]]; then
+              gh issue create \
+                --title "Upstream mpv-android ${NEW_TAG} sync conflict" \
+                --body "$(cat <<EOF
+          Automatic sync from \`mpv-android\` \`${OLD_TAG}\` → \`${NEW_TAG}\` hit merge conflicts and was aborted cleanly (\`main\` was not modified).
+
+          ### Conflicting files
+          \`\`\`
+          ${CONFLICTS}
+          \`\`\`
+
+          Resolve locally and push to \`main\` to trigger a signed ARM64 release.
+          EOF
+          )"
+            fi
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "${NEW_TAG}" > UPSTREAM_TAG
+
+          if ! python3 tests/verify_parity.py; then
+            git reset --hard HEAD
+            git clean -fd
+            gh issue create \
+              --title "Upstream mpv-android ${NEW_TAG} failed parity verification" \
+              --body "Automatic sync to \`${NEW_TAG}\` applied cleanly, but \`tests/verify_parity.py\` failed. \`main\` was left unchanged."
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git add -A
+          git commit -m "Sync upstream mpv-android ${OLD_TAG} -> ${NEW_TAG}"
+          git push origin main
+          echo "updated=true" >> "$GITHUB_OUTPUT"
+
+  build-release:
+    needs: sync
+    if: needs.sync.outputs.updated == 'true'
+    uses: ./.github/workflows/build-lean-arm64.yml
+    with:
+      ref: main
+    secrets: inherit

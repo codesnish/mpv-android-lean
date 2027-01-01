@@ -5,6 +5,13 @@ on:
     branches:
       - main
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Git ref to build'
+        required: false
+        type: string
+        default: 'main'
 
 permissions:
   contents: write
@@ -15,6 +22,20 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Read upstream base version
+        id: ver
+        run: |
+          UPSTREAM_TAG="$(tr -d ' \r\n' < UPSTREAM_TAG)"
+          BASE_VER="${UPSTREAM_TAG//-/.}"
+          IFS='-' read -r Y M D <<< "$UPSTREAM_TAG"
+          VER_CODE=$(( ((10#$Y - 2025) * 10000 + 10#$M * 100 + 10#$D) * 100 + GITHUB_RUN_NUMBER ))
+          echo "upstream_tag=$UPSTREAM_TAG" >> "$GITHUB_OUTPUT"
+          echo "base_ver=$BASE_VER" >> "$GITHUB_OUTPUT"
+          echo "version_name=${BASE_VER}.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VER_CODE}" >> "$GITHUB_OUTPUT"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -35,15 +56,15 @@ jobs:
         uses: actions/cache@v4
         with:
           path: buildscripts/prefix/arm64
-          key: arm64-prefix-2026-09-17-cp1.6.2-v1
+          key: arm64-prefix-${{ steps.ver.outputs.upstream_tag }}-cp1.6.2-v1
 
       - name: Run static parity verification
         run: python3 tests/verify_parity.py
 
       - name: Build ARM64 Lean APK and verify < 1 MB growth
         run: |
-          export LEAN_VERSION_NAME="2026.09.17.${GITHUB_RUN_NUMBER}"
-          export LEAN_VERSION_CODE=$((48 + GITHUB_RUN_NUMBER))
+          export LEAN_VERSION_NAME="${{ steps.ver.outputs.version_name }}"
+          export LEAN_VERSION_CODE="${{ steps.ver.outputs.version_code }}"
           chmod +x build-lean-arm64.sh buildscripts/scripts/chromaprint.sh
           ./build-lean-arm64.sh
 
@@ -84,10 +105,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          VER="2026.09.17.${GITHUB_RUN_NUMBER}"
+          UPSTREAM_TAG="${{ steps.ver.outputs.upstream_tag }}"
+          VER="${{ steps.ver.outputs.version_name }}"
           TAG="v${VER}"
           NOTES=$(cat <<EOF
-          Signed ARM64 release build of **mpv Lean** \`${VER}\` (based on upstream \`mpv-android\` \`2026-09-17\`).
+          Signed ARM64 release build of **mpv Lean** \`${VER}\` (based on upstream \`mpv-android\` \`${UPSTREAM_TAG}\`).
 
           ### Size Gate Verification
           - Unmodified Default ARM64 APK: \`${DEF_BYTES}\` bytes
